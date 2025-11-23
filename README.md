@@ -21,24 +21,29 @@ The backend is structured as a collection of microservices communicating via Red
            │ Redis Pub/Sub
            ▼
     ┌──────────────────────────────────────┐
-    │         Redis Message Broker          │
+    │         Redis Message Broker         │
     └─────┬────┬────┬────┬─────────────────┘
           │    │    │    │
-    ┌─────▼────▼────▼────▼─────────────────┐
+    ┌─────▼────▼────▼────▼──────────────────┐
     │       Microservices Layer             │
-    │                                        │
+    │                                       │
     │  ┌──────────────┐  ┌───────────────┐  │
     │  │ micro-users  │  │micro-products │  │
     │  │ (Port 8001)  │  │  (Port 8002)  │  │
     │  │  User CRUD   │  │  Product CRUD │  │
-    │  └──────┬───────┘  └──────┬────────┘  │
-    │         │                 │            │
-    │  ┌──────▼────────┐  ┌────▼─────────┐  │
+    │  └──────────────┘  └───────────────┘  │
+    │                                       │
+    │  ┌───────────────┐  ┌──────────────┐  │
     │  │micro-machines │  │ micro-demand │  │
     │  │ (Port 8003)   │  │  (Port 8004) │  │
     │  │ Machine CRUD  │  │  Demand CRUD │  │
-    │  └──────┬────────┘  └──────┬───────┘  │
-    └─────────┼───────────────────┼─────────┘
+    │  └───────────────┘  └──────────────┘  │
+    │  ┌───────────────┐                    │
+    │  │micro-planner  │                    │
+    │  │ (Port 8005)   │                    │
+    │  │ Machine CRUD  │                    │
+    │  └───────────────┘                    │
+    └─────────┬───────────────────┬─────────┘
               │                   │
               ▼                   ▼
     ┌─────────────────────────────────────┐
@@ -86,6 +91,14 @@ The backend is structured as a collection of microservices communicating via Red
 - **Database**: Yes (machines table)
 
 ### 5. **micro-demand** (Port 8004)
+- **Purpose**: Demand management
+- **Responsibilities**:
+  - Demand CRUD operations
+  - Fields: product_id, quantity, need_date
+- **External Access**: Via micro-access (Gateway)
+- **Database**: Yes (demand table)
+
+### 6. **micro-planner** (Port 8005)
 - **Purpose**: Demand management
 - **Responsibilities**:
   - Demand CRUD operations
@@ -283,17 +296,3 @@ All existing endpoints remain the same, just change the base URL.
 - Ensure PostgreSQL is running
 - Verify DATABASE_URL in `.env`
 - Each service will automatically create its tables on startup
-
-## Legacy Files
-
-The following monolithic files are no longer used:
-- `main.py` (replaced by micro-gateway)
-- `auth.py` (functionality split into micro-access and shared/auth_utils.py)
-- `database.py` (replaced by shared/database_utils.py)
-- `models.py` (split across microservices)
-- `schemas.py` (split across microservices)
-- `routers/auth.py` (moved to micro-access)
-- `routers/users.py` (moved to micro-users)
-- `routers/numbers.py` (removed as no longer needed)
-
-These can be safely deleted once migration is verified.
