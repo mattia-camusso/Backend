@@ -2,26 +2,27 @@
 from typing import Annotated, List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
+from pydantic import BaseModel
 import json
 
 import sys
 sys.path.append('..')
 from database import get_db
 from models import BillOfOperation as BOPModel, Product as ProductModel
-from schemas import BOP, BOPCreate, BOPUpdate, BOPWithMachine
+from schemas import BOP, BOPCreate, BOPUpdate, BOPWithMachines
 from shared.redis_utils import RedisClient, serialize_request
 
 router = APIRouter(prefix="/bop", tags=["bop"])
 redis_client = RedisClient()
 
 
-@router.get("/products/{product_id}/bop", response_model=List[BOPWithMachine])
+@router.get("/products/{product_id}/bop", response_model=List[BOPWithMachines])
 async def get_product_bop(
     product_id: int,
     db: Annotated[AsyncSession, Depends(get_db)]
 ):
-    """Get all BOP entries for a product with machine details"""
+    """Get all BOP entries for a product with available machines by class"""
     # Check if product exists
     result = await db.execute(
         select(ProductModel).filter(ProductModel.id == product_id)
@@ -34,37 +35,38 @@ async def get_product_bop(
             detail="Product not found"
         )
     
-    # Get BOP entries
+    # Get BOP entries ordered by operation_order
     result = await db.execute(
-        select(BOPModel).filter(BOPModel.product_id == product_id)
+        select(BOPModel)
+        .filter(BOPModel.product_id == product_id)
+        .order_by(BOPModel.operation_order.asc())
     )
     bop_entries = result.scalars().all()
     
-    # Enrich with machine details from micro-machines service
+    # Enrich with available machines for each machine class
     enriched_entries = []
     for bop in bop_entries:
         bop_dict = {
             "id": bop.id,
             "product_id": bop.product_id,
-            "machine_id": bop.machine_id,
+            "machine_class": bop.machine_class,
             "operation_time": bop.operation_time,
-            "machine": None
+            "operation_order": bop.operation_order,
+            "available_machines": []
         }
         
-        # Fetch machine details via Redis
+        # Fetch all machines of this class via Redis
         try:
-            # Ensure connection is open (though publish_request uses self.client which must be connected)
             if not redis_client.client:
                 await redis_client.connect()
                 
             request_data = serialize_request(
                 method="GET",
-                path=f"/machines/{bop.machine_id}",
+                path="/machines/",
                 headers={},
                 body=None
             )
             
-            # Use the helper method which handles request_id and subscription
             response = await redis_client.publish_request(
                 channel="micro-machines",
                 request_data=request_data,
@@ -72,10 +74,15 @@ async def get_product_bop(
             )
             
             if response and response.get('status_code') == 200:
-                bop_dict["machine"] = response.get('body')
+                all_machines = response.get('body', [])
+                # Filter machines by class
+                bop_dict["available_machines"] = [
+                    m for m in all_machines 
+                    if m.get('machine_class') == bop.machine_class
+                ]
                 
         except Exception as e:
-            print(f"Failed to fetch machine {bop.machine_id}: {e}")
+            print(f"Failed to fetch machines for class {bop.machine_class}: {e}")
         
         enriched_entries.append(bop_dict)
     
@@ -107,26 +114,56 @@ async def create_bop_entry(
             detail="Only manufactured products can have a BOP"
         )
     
-    # Check if entry already exists
-    result = await db.execute(
-        select(BOPModel).filter(
-            BOPModel.product_id == product_id,
-            BOPModel.machine_id == bop.machine_id
+    # Validate that machines of this class exist
+    try:
+        if not redis_client.client:
+            await redis_client.connect()
+            
+        request_data = serialize_request(
+            method="GET",
+            path="/machines/",
+            headers={},
+            body=None
         )
-    )
-    existing = result.scalars().first()
+        
+        response = await redis_client.publish_request(
+            channel="micro-machines",
+            request_data=request_data,
+            timeout=5
+        )
+        
+        if response and response.get('status_code') == 200:
+            all_machines = response.get('body', [])
+            machines_of_class = [m for m in all_machines if m.get('machine_class') == bop.machine_class]
+            if not machines_of_class:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"No machines found for class '{bop.machine_class}'"
+                )
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Warning: Could not validate machine class: {e}")
+        # Continue anyway - validation is not critical
     
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This machine is already in the BOP. Use PUT to update operation time."
+    # Auto-assign operation_order if not provided
+    if bop.operation_order is None:
+        # Get the max operation_order for this product
+        result = await db.execute(
+            select(func.max(BOPModel.operation_order))
+            .filter(BOPModel.product_id == product_id)
         )
+        max_order = result.scalar()
+        operation_order = (max_order + 1) if max_order is not None else 1
+    else:
+        operation_order = bop.operation_order
     
     # Create BOP entry
     new_bop = BOPModel(
         product_id=product_id,
-        machine_id=bop.machine_id,
-        operation_time=bop.operation_time
+        machine_class=bop.machine_class,
+        operation_time=bop.operation_time,
+        operation_order=operation_order
     )
     
     db.add(new_bop)
@@ -154,7 +191,13 @@ async def update_bop_entry(
             detail="BOP entry not found"
         )
     
-    bop_entry.operation_time = bop_update.operation_time
+    # Update fields if provided
+    if bop_update.machine_class is not None:
+        bop_entry.machine_class = bop_update.machine_class
+    if bop_update.operation_time is not None:
+        bop_entry.operation_time = bop_update.operation_time
+    if bop_update.operation_order is not None:
+        bop_entry.operation_order = bop_update.operation_order
     
     await db.commit()
     await db.refresh(bop_entry)
@@ -183,3 +226,54 @@ async def delete_bop_entry(
     await db.commit()
     
     return None
+
+
+class ReorderItem(BaseModel):
+    """Schema for reordering a single BOP entry"""
+    bop_id: int
+    operation_order: int
+
+
+@router.post("/products/{product_id}/bop/reorder", status_code=status.HTTP_200_OK)
+async def reorder_bop_entries(
+    product_id: int,
+    reorder_items: List[ReorderItem],
+    db: Annotated[AsyncSession, Depends(get_db)]
+):
+    """Bulk update operation orders for a product's BOP"""
+    # Check if product exists
+    result = await db.execute(
+        select(ProductModel).filter(ProductModel.id == product_id)
+    )
+    product = result.scalars().first()
+    
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found"
+        )
+    
+    # Update each BOP entry's order
+    for item in reorder_items:
+        result = await db.execute(
+            select(BOPModel).filter(BOPModel.id == item.bop_id)
+        )
+        bop_entry = result.scalars().first()
+        
+        if not bop_entry:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"BOP entry {item.bop_id} not found"
+            )
+        
+        if bop_entry.product_id != product_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"BOP entry {item.bop_id} does not belong to product {product_id}"
+            )
+        
+        bop_entry.operation_order = item.operation_order
+    
+    await db.commit()
+    
+    return {"message": "Operation orders updated successfully"}

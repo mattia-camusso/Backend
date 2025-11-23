@@ -9,11 +9,16 @@ class ProductionOrder(BaseModel):
     quantity: float
     start_date: datetime
     end_date: datetime
+    duration_days: int = 0  # NEW: Number of days required for this operation
     status: str = "planned"
     required_machine_id: Optional[int] = None
     required_machine_name: Optional[str] = None
     is_delayed: bool = False
     delay_days: int = 0
+    operation_order: Optional[int] = None  # NEW: Operation sequence number
+    machine_class: Optional[str] = None    # NEW: Machine class for this operation
+    parent_product_id: Optional[int] = None # NEW: Parent product ID
+    parent_product_name: Optional[str] = None # NEW: Parent product name
 
 class PurchaseOrder(BaseModel):
     product_id: int

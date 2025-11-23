@@ -43,6 +43,73 @@ async def get_product_bom(
     return bom_entries
 
 
+@router.get("/products/{product_id}/bom/tree")
+async def get_product_bom_tree(
+    product_id: int,
+    db: Annotated[AsyncSession, Depends(get_db)]
+):
+    """Get BOM in recursive tree structure"""
+    # Check if product exists
+    result = await db.execute(
+        select(ProductModel).filter(ProductModel.id == product_id)
+    )
+    product = result.scalars().first()
+    
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found"
+        )
+    
+    async def build_tree(prod_id: int, accumulated_qty: float = 1.0):
+        """Recursively build BOM tree"""
+        # Get this product's BOM entries
+        result = await db.execute(
+            select(BOMModel)
+            .filter(BOMModel.parent_product_id == prod_id)
+            .options(selectinload(BOMModel.component_product))
+        )
+        bom_entries = result.scalars().all()
+        
+        components = []
+        for entry in bom_entries:
+            component = entry.component_product
+            actual_quantity = entry.quantity * accumulated_qty
+            
+            # Check if this component has its own BOM
+            has_bom_result = await db.execute(
+                select(BOMModel)
+                .filter(BOMModel.parent_product_id == component.id)
+                .limit(1)
+            )
+            has_bom = has_bom_result.scalars().first() is not None
+            
+            # Recursively build children if component is manufactured
+            children = []
+            if component.type == "manufactured" and has_bom:
+                children = await build_tree(component.id, actual_quantity)
+            
+            components.append({
+                "component_id": component.id,
+                "component_name": component.name,
+                "quantity": entry.quantity,
+                "accumulated_quantity": actual_quantity,
+                "type": component.type,
+                "has_bom": has_bom,
+                "children": children
+            })
+        
+        return components
+    
+    tree = {
+        "product_id": product.id,
+        "product_name": product.name,
+        "components": await build_tree(product.id)
+    }
+    
+    return tree
+
+
 @router.post("/products/{product_id}/bom", response_model=BOM, status_code=status.HTTP_201_CREATED)
 async def create_bom_entry(
     product_id: int,

@@ -75,18 +75,21 @@ class BOMWithProduct(BOM):
 # BOP Schemas
 class BOPBase(BaseModel):
     """Base BOP schema"""
-    machine_id: int
+    machine_class: str = Field(description="Machine class that can perform this operation")
     operation_time: float = Field(gt=0, description="Operation time in hours")
+    operation_order: int = Field(default=0, ge=0, description="Order of operation execution")
 
 
 class BOPCreate(BOPBase):
     """Schema for creating a BOP entry"""
-    pass
+    operation_order: Optional[int] = Field(None, ge=0, description="Order of operation execution (auto-assigned if not provided)")
 
 
 class BOPUpdate(BaseModel):
     """Schema for updating a BOP entry"""
-    operation_time: float = Field(gt=0, description="Operation time in hours")
+    machine_class: Optional[str] = Field(None, description="Machine class that can perform this operation")
+    operation_time: Optional[float] = Field(None, gt=0, description="Operation time in hours")
+    operation_order: Optional[int] = Field(None, ge=0, description="Order of operation execution")
 
 
 class BOP(BOPBase):
@@ -98,9 +101,9 @@ class BOP(BOPBase):
         from_attributes = True
 
 
-class BOPWithMachine(BOP):
-    """BOP with machine details fetched from micro-machines service"""
-    machine: Optional[dict] = None  # Machine details from micro-machines
+class BOPWithMachines(BOP):
+    """BOP with available machines of the specified class"""
+    available_machines: Optional[List[dict]] = None  # List of machines of this class
     
     class Config:
         from_attributes = True

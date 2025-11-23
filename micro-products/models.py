@@ -42,13 +42,14 @@ class BillOfMaterial(Base):
 
 
 class BillOfOperation(Base):
-    """Bill of Operation model - defines machines needed for manufactured products"""
+    """Bill of Operation model - defines machine classes needed for manufactured products"""
     __tablename__ = "bill_of_operations"
     
     id = Column(Integer, primary_key=True, index=True)
     product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
-    machine_id = Column(Integer, nullable=False)  # References machine in micro-machines service
+    machine_class = Column(String, nullable=False)  # Machine class that can perform this operation
     operation_time = Column(Float, nullable=False)  # Time in hours
+    operation_order = Column(Integer, nullable=False, default=0)  # Order of operation execution
     
     # Relationship
     product = relationship("Product", back_populates="bop_entries")

@@ -16,6 +16,9 @@ class MRPEngine:
         # Global Inventory State (maintained across demands)
         self.projected_inventory = {} # Map product_id -> quantity
         
+        # Machine Availability Tracking (when each machine becomes free)
+        self.machine_availability = {}  # Map machine_id -> datetime when available
+        
         # Per-Demand Results (reset for each demand)
         self.current_production_orders = []
         self.current_purchase_orders = []
@@ -51,6 +54,11 @@ class MRPEngine:
             r_mach = await client.get("http://localhost:8002/machines/")
             machines_list = r_mach.json()
             self.machines = {m['id']: m for m in machines_list}
+            
+            # Initialize machine availability - all machines start available now
+            now = datetime.now()
+            for machine_id in self.machines.keys():
+                self.machine_availability[machine_id] = now
 
     def run_mrp(self) -> List[DemandPlan]:
         """Executes the MRP logic with Forward Scheduling, grouped by Demand"""
@@ -78,7 +86,14 @@ class MRPEngine:
             today = datetime.now()
             
             # Calculate Earliest Availability Date and create orders
-            available_date = self._process_requirement_forward(product_id, quantity, today, need_date)
+            available_date = self._process_requirement_forward(
+                product_id, 
+                quantity, 
+                today, 
+                need_date,
+                parent_product_id=None, # Top level demand has no parent product
+                parent_product_name=None
+            )
             
             # Check for delay
             is_delayed = available_date.date() > need_date.date()
@@ -97,7 +112,7 @@ class MRPEngine:
             
         return demand_plans
 
-    def _process_requirement_forward(self, product_id: int, gross_quantity: float, earliest_start_date: datetime, need_date: datetime) -> datetime:
+    def _process_requirement_forward(self, product_id: int, gross_quantity: float, earliest_start_date: datetime, need_date: datetime, parent_product_id: int = None, parent_product_name: str = None) -> datetime:
         """
         Calculates when a product can be available starting from earliest_start_date.
         Creates orders along the way.
@@ -121,7 +136,7 @@ class MRPEngine:
             if product['type'] == 'purchased':
                 return self._schedule_purchase_forward(product, net_quantity, earliest_start_date, need_date)
             else:
-                return self._schedule_production_forward(product, net_quantity, earliest_start_date, need_date)
+                return self._schedule_production_forward(product, net_quantity, earliest_start_date, need_date, parent_product_id, parent_product_name)
 
     def _schedule_purchase_forward(self, product, quantity, start_date, need_date) -> datetime:
         lead_time = product.get('lead_time') or 0
@@ -148,7 +163,7 @@ class MRPEngine:
         
         return available_date
 
-    def _schedule_production_forward(self, product, quantity, start_date, need_date) -> datetime:
+    def _schedule_production_forward(self, product, quantity, start_date, need_date, parent_product_id=None, parent_product_name=None) -> datetime:
         # 1. Determine when components will be available
         bom_entries = self.boms.get(product['id'], [])
         
@@ -160,7 +175,9 @@ class MRPEngine:
                 bom['component_product_id'], 
                 component_qty, 
                 start_date, # Can start looking for components from now
-                need_date # This is just for reference/delay calc, not a hard constraint anymore
+                need_date, # This is just for reference/delay calc, not a hard constraint anymore
+                parent_product_id=product['id'], # Current product is the parent
+                parent_product_name=product['name']
             )
             component_availability_dates.append(avail_date)
             
@@ -170,39 +187,100 @@ class MRPEngine:
         else:
             production_start_date = start_date
             
-        # 2. Calculate Production Duration
+        # 2. Calculate Production Duration with Sequential Operations and Machine Assignment
         bop_entries = self.bops.get(product['id'], [])
         
-        if not bop_entries:
+        # Sort BOP entries by operation_order to ensure sequential execution
+        bop_entries_sorted = sorted(bop_entries, key=lambda x: x.get('operation_order', 0))
+        
+        if not bop_entries_sorted:
             production_end_date = production_start_date
             machine_id = None
             machine_name = None
         else:
-            first_op = bop_entries[0]
-            machine_id = first_op['machine_id']
-            machine = self.machines.get(machine_id)
-            machine_name = machine['name'] if machine else None
-            working_hours = machine.get('working_hours', 10.0) if machine else 10.0
+            # Process each operation sequentially and create individual production orders
+            current_operation_start = production_start_date
+            assigned_machine = None
             
-            total_hours_per_unit = sum(entry['operation_time'] for entry in bop_entries)
-            total_production_hours = total_hours_per_unit * quantity
-            days_needed = math.ceil(total_production_hours / working_hours)
+            for idx, bop_entry in enumerate(bop_entries_sorted):
+                machine_class_name = bop_entry.get('machine_class')
+                operation_order_num = bop_entry.get('operation_order', idx + 1)
+                
+                # Find all machines of this class
+                machines_of_class = [
+                    (m_id, m) for m_id, m in self.machines.items() 
+                    if m.get('machine_class') == machine_class_name
+                ]
+                
+                if machines_of_class:
+                    # Select the machine that will be available soonest (load balancing)
+                    selected_machine_id, selected_machine = min(
+                        machines_of_class,
+                        key=lambda x: self.machine_availability.get(x[0], datetime.now())
+                    )
+                    
+                    # Get machine capacity (pieces per hour) and working hours
+                    capacity = selected_machine.get('capacity', 1.0)  # pieces/hour
+                    working_hours = selected_machine.get('working_hours', 10.0)
+                    
+                    # Calculate when this machine will actually be available to start
+                    machine_available_at = self.machine_availability.get(selected_machine_id, current_operation_start)
+                    actual_operation_start = max(current_operation_start, machine_available_at)
+                    
+                    # Calculate time for this operation using CAPACITY (in hours - precise, no rounding!)
+                    hours_needed = quantity / capacity if capacity > 0 else quantity
+                    
+                    # Convert hours to timedelta - NO ROUNDING, keep precise fractional days
+                    operation_duration = timedelta(hours=hours_needed)
+                    
+                    # This operation ends after its duration
+                    operation_end = actual_operation_start + operation_duration
+                    
+                    # Update machine availability
+                    self.machine_availability[selected_machine_id] = operation_end
+                    
+                    machine_id = selected_machine_id
+                    machine_name = selected_machine['name']
+                else:
+                    # No machines - use defaults
+                    capacity = 1.0
+                    working_hours = 10.0
+                    actual_operation_start = current_operation_start
+                    hours_needed = quantity / capacity
+                    operation_duration = timedelta(hours=hours_needed)
+                    operation_end = current_operation_start + operation_duration
+                    machine_id = None
+                    machine_name = None
+                
+                # Create production order for THIS operation
+                is_delayed = operation_end.date() > need_date.date()
+                delay_days = (operation_end.date() - need_date.date()).days if is_delayed else 0
+                
+                # Calculate duration - only round for display purposes
+                duration_hours = (operation_end - actual_operation_start).total_seconds() / 3600
+                duration_days = math.ceil(duration_hours / 24)  # Convert to days, round up for display
+                
+                self.current_production_orders.append(ProductionOrder(
+                    product_id=product['id'],
+                    product_name=product['name'],
+                    quantity=quantity,
+                    start_date=actual_operation_start,
+                    end_date=operation_end,
+                    duration_days=duration_days,
+                    required_machine_id=machine_id,
+                    required_machine_name=machine_name,
+                    is_delayed=is_delayed,
+                    delay_days=delay_days,
+                    operation_order=operation_order_num,  # NEW: Track operation sequence
+                    machine_class=machine_class_name,      # NEW: Track machine class
+                    parent_product_id=parent_product_id,   # NEW: Parent info
+                    parent_product_name=parent_product_name # NEW: Parent info
+                ))
+                
+                # Next operation starts after this one completes
+                current_operation_start = operation_end
             
-            production_end_date = production_start_date + timedelta(days=days_needed)
-
-        is_delayed = production_end_date.date() > need_date.date()
-        delay_days = (production_end_date.date() - need_date.date()).days if is_delayed else 0
-
-        self.current_production_orders.append(ProductionOrder(
-            product_id=product['id'],
-            product_name=product['name'],
-            quantity=quantity,
-            start_date=production_start_date,
-            end_date=production_end_date,
-            required_machine_id=machine_id,
-            required_machine_name=machine_name,
-            is_delayed=is_delayed,
-            delay_days=delay_days
-        ))
+            # Final production end date is when the last operation completes
+            production_end_date = current_operation_start
         
         return production_end_date
