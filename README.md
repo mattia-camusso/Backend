@@ -8,7 +8,7 @@ The backend is structured as a collection of microservices communicating via Red
 
 ```
 ┌─────────────────────────────────────────────────┐
-│                   Frontend                       │
+│                   Frontend                      │
 └──────────────────┬──────────────────────────────┘
                    │ HTTP Requests
                    ▼
