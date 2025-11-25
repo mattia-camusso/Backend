@@ -19,6 +19,9 @@ class MRPEngine:
         # Machine Availability Tracking (when each machine becomes free)
         self.machine_availability = {}  # Map machine_id -> datetime when available
         
+        # Daily Machine Usage Tracking (to enforce working hours limit)
+        self.machine_daily_usage = {}  # Map (machine_id, date_str) -> hours_used
+        
         # Per-Demand Results (reset for each demand)
         self.current_production_orders = []
         self.current_purchase_orders = []
@@ -28,7 +31,11 @@ class MRPEngine:
         async with httpx.AsyncClient() as client:
             # 1. Fetch Products
             r_prod = await client.get("http://localhost:8004/products/")
-            products_list = r_prod.json()
+            if r_prod.status_code != 200:
+                print(f"Error fetching products: {r_prod.status_code} {r_prod.text}")
+                products_list = []
+            else:
+                products_list = r_prod.json()
             self.products = {p['id']: p for p in products_list}
             
             # Initialize projected inventory
@@ -46,13 +53,21 @@ class MRPEngine:
                     if r_bop.status_code == 200:
                         self.bops[p['id']] = r_bop.json()
 
-            # 3. Fetch Demand
-            r_demand = await client.get("http://localhost:8003/demand/")
-            self.demands = r_demand.json()
+            # 3. Fetch Demand (Port 8002)
+            r_demand = await client.get("http://localhost:8002/demand/")
+            if r_demand.status_code != 200:
+                print(f"Error fetching demand: {r_demand.status_code} {r_demand.text}")
+                self.demands = []
+            else:
+                self.demands = r_demand.json()
             
-            # 4. Fetch Machines
-            r_mach = await client.get("http://localhost:8002/machines/")
-            machines_list = r_mach.json()
+            # 4. Fetch Machines (Port 8003)
+            r_mach = await client.get("http://localhost:8003/machines/")
+            if r_mach.status_code != 200:
+                print(f"Error fetching machines: {r_mach.status_code} {r_mach.text}")
+                machines_list = []
+            else:
+                machines_list = r_mach.json()
             self.machines = {m['id']: m for m in machines_list}
             
             # Initialize machine availability - all machines start available now
@@ -230,11 +245,34 @@ class MRPEngine:
                     # Calculate time for this operation using CAPACITY (in hours - precise, no rounding!)
                     hours_needed = quantity / capacity if capacity > 0 else quantity
                     
-                    # Convert hours to timedelta - NO ROUNDING, keep precise fractional days
-                    operation_duration = timedelta(hours=hours_needed)
+                    # ENFORCE DAILY WORKING HOURS LIMIT using GREEDY BIN-PACKING
+                    # Operations can split across days to fill available capacity
                     
-                    # This operation ends after its duration
-                    operation_end = actual_operation_start + operation_duration
+                    remaining_hours = hours_needed
+                    current_day = actual_operation_start.date()
+                    operation_start_time = actual_operation_start
+                    
+                    # Allocate hours greedily across days
+                    while remaining_hours > 0.001:  # Small epsilon for floating point
+                        date_key = (selected_machine_id, current_day.strftime('%Y-%m-%d'))
+                        used_today = self.machine_daily_usage.get(date_key, 0.0)
+                        available_today = working_hours - used_today
+                        
+                        if available_today > 0.001:  # Some capacity available
+                            # Allocate as much as possible to this day
+                            hours_to_allocate = min(remaining_hours, available_today)
+                            self.machine_daily_usage[date_key] = used_today + hours_to_allocate
+                            remaining_hours -= hours_to_allocate
+                        
+                        # Move to next day if there are still hours remaining
+                        if remaining_hours > 0.001:
+                            current_day += timedelta(days=1)
+                    
+                    # Operation ends on the last day we allocated hours to
+                    # Calculate end time more precisely
+                    hours_allocated_on_last_day = self.machine_daily_usage[(selected_machine_id, current_day.strftime('%Y-%m-%d'))]
+                    # End time on last day = start of day + hours allocated
+                    operation_end = datetime.combine(current_day, operation_start_time.time()) + timedelta(hours=hours_allocated_on_last_day)
                     
                     # Update machine availability
                     self.machine_availability[selected_machine_id] = operation_end

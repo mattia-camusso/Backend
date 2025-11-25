@@ -79,10 +79,12 @@ class PlanPersistenceService:
         db: AsyncSession
     ) -> Optional[SavedPlan]:
         """Retrieve the current saved plan"""
+        from sqlalchemy.orm import selectinload
         result = await db.execute(
             select(SavedPlan)
             .filter(SavedPlan.is_current == True)
             .order_by(SavedPlan.generated_at.desc())
+            .options(selectinload(SavedPlan.production_orders))
             .limit(1)
         )
         return result.scalars().first()
